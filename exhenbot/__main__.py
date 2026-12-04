@@ -1,6 +1,8 @@
 import asyncio
 import re
+from urllib.parse import urlsplit
 from typing import Any, List
+from weakref import WeakValueDictionary
 
 from loguru import logger
 from telegram import (
@@ -34,6 +36,7 @@ from .storage import (
     delete_task,
     get_all_tasks,
     get_gallery,
+    get_sent_gallery_ids,
     upsert_gallery,
     upsert_task,
 )
@@ -63,6 +66,9 @@ uploader = FileUploader(
 )
 telegraph = TelegraphClient(access_token=settings.telegraph_token)
 ehtag = EhTagConverter(local_dir=settings.local_dir)
+gallery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+GALLERY_ID_RE = re.compile(r"/g/(\d+)(?:/|$)")
+
 
 
 async def resolve_image_urls(mpv_info: MpvInfo) -> List[str]:
@@ -101,24 +107,40 @@ async def parse_url(
     send_if_exists: bool = True,
     force_update: bool = False,
     chat_id: int | None = None,
+    *,
+    reset_quota: bool = False,
 ) -> Gallery | None:
+    match = GALLERY_ID_RE.search(urlsplit(url).path)
+    if match is None:
+        raise ValueError(f"Cannot parse gallery ID from URL: {url}")
+    gid = int(match[1])
+
+    # Share database writes and page creation for concurrent requests for this ID.
+    async with gallery_locks.setdefault(gid, asyncio.Lock()):
+        existing = await get_gallery(gid) if not force_update else None
+        if existing is not None:
+            existing.chat_ids = existing.chat_ids or []
+            if chat_id and chat_id in existing.chat_ids:
+                return existing if send_if_exists else None
+            if chat_id:
+                existing.chat_ids.append(chat_id)
+                await existing.save(update_fields=["chat_ids", "updated_at"])
+            return existing
+
+        if reset_quota:
+            await client.reset_gp()
+        return await create_gallery(url, author_name, author_url, chat_id)
+
+
+async def create_gallery(
+    url: str, author_name: str | None, author_url: str | None, chat_id: int | None
+) -> Gallery:
     if author_name is None:
         author_name = settings.telegraph_author_name
     if author_url is None:
         author_url = settings.telegraph_author_url
     gallery_info = await client.get_gallery_info(url)
     logger.info(f"Parsing gallery: {gallery_info.gid} {gallery_info.title}")
-    exist = await get_gallery(gallery_info.gid) if not force_update else None
-    if exist is not None:
-        logger.info(f"Gallery already exists: {gallery_info.gid} {gallery_info.title}")
-        exist.chat_ids = exist.chat_ids or []
-        already_sent = chat_id and chat_id in exist.chat_ids
-        if not send_if_exists and already_sent:
-            return
-        if chat_id and not already_sent:
-            exist.chat_ids.append(chat_id)
-            await exist.save()
-        return exist
     mpv_info = await client.fetch_mpv_info(url)
     logger.info(f"Fetching MPV info: {gallery_info.gid} {gallery_info.title}")
     uploader_urls = await resolve_image_urls(mpv_info)
@@ -161,8 +183,10 @@ async def job_process(context: ContextTypes.DEFAULT_TYPE):
                 next_gid=last_gid_value,
             )
             logger.info(f"Found {len(entries)} galleries")
+            sent_ids = await get_sent_gallery_ids([e.gid for e in entries], t.chat_id)
             for e in entries:
-                await client.reset_gp()
+                if e.gid in sent_ids:
+                    continue
                 logger.info(f"Parsing gallery: {e.gid} {e.title}")
                 try:
                     gallery = await parse_url(
@@ -171,6 +195,7 @@ async def job_process(context: ContextTypes.DEFAULT_TYPE):
                         author_url=t.author_url,
                         send_if_exists=False,
                         chat_id=t.chat_id,
+                        reset_quota=True,
                     )
                 except Exception as err:
                     logger.error(f"Error parsing gallery: {e} {err}")
@@ -197,6 +222,9 @@ async def job_process(context: ContextTypes.DEFAULT_TYPE):
                             except Exception:
                                 pass
                             break
+
+            if last_gid_value is None:
+                break
 
 
 def generate_telegraph_message(gallery: Gallery) -> str:

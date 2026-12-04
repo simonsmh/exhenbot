@@ -201,4 +201,21 @@ docker run --env-file stack.env --rm exhenbot:local
 
 [GPL-3.0-or-later](LICENSE)
 
+## 测试
 
+使用 Python 3.14 和 uv 运行单元测试及 SQLite 集成测试。
+
+```sh
+uv sync --locked
+uv run --locked python -m unittest discover -s tests -v
+```
+
+测试 PostgreSQL 时，将 `EXHENBOT_TEST_DB_URL` 设置为专用测试库的连接 URL。
+每项集成测试开始前都会清空该库的画廊和任务表。
+
+```sh
+uv run --locked python -m unittest discover -s tests -p test_integration.py -v
+```
+
+GitHub Actions 会测试两种数据库后端并构建 Python 分发包。
+主分支的 Docker 镜像发布任务会等待这些检查通过。

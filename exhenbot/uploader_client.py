@@ -2,9 +2,9 @@ import asyncio
 import base64
 import hashlib
 import mimetypes
-import os
-from typing import Optional, Tuple
-from urllib.parse import urlparse
+from email.utils import parsedate_to_datetime
+from time import monotonic, time
+from typing import Tuple
 
 import aiobotocore.session
 import httpx
@@ -36,9 +36,37 @@ class FileUploader:
         self.semaphore = asyncio.Semaphore(semaphore_size)
         self.s3_config = s3_config
         self.imgbb_api_key = imgbb_api_key
+        self._retry_after: dict[str, float] = {}
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+    def _available(self, provider: str) -> bool:
+        return monotonic() >= self._retry_after.get(provider, 0.0)
+
+    async def _upload_request(self, provider: str, **kwargs) -> httpx.Response:
+        try:
+            return await retry_request(
+                self.client,
+                method="POST",
+                url=provider,
+                non_retryable_statuses=(403, 404, 412, 429),
+                **kwargs,
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 429:
+                retry_after = error.response.headers.get("Retry-After", "").strip()
+                if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 18:
+                    delay = int(retry_after)
+                else:
+                    try:
+                        delay = max(0.0, parsedate_to_datetime(retry_after).timestamp() - time())
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        delay = 30.0
+                self._retry_after[provider] = max(
+                    self._retry_after.get(provider, 0.0), monotonic() + delay
+                )
+            raise
 
     async def _check_content(self, url: str) -> bool:
         try:
@@ -65,10 +93,8 @@ class FileUploader:
     # ------------------------------------------------------------------
 
     async def _catbox_url_upload(self, url: str) -> str:
-        r = await retry_request(
-            self.client,
-            method="POST",
-            url=self.CATBOX_URL,
+        r = await self._upload_request(
+            self.CATBOX_URL,
             data={"reqtype": "urlupload", "userhash": "", "url": url},
         )
         r.raise_for_status()
@@ -80,10 +106,8 @@ class FileUploader:
     async def _imgbb_url_upload(self, url: str) -> str:
         if not self.imgbb_api_key:
             raise RuntimeError("IMGBB_API_KEY not configured")
-        r = await retry_request(
-            self.client,
-            method="POST",
-            url=self.IMGBB_URL,
+        r = await self._upload_request(
+            self.IMGBB_URL,
             data={"key": self.imgbb_api_key, "image": url},
         )
         r.raise_for_status()
@@ -97,10 +121,8 @@ class FileUploader:
     # ------------------------------------------------------------------
 
     async def _catbox_file_upload(self, content: bytes, content_type: str, filename: str) -> str:
-        r = await retry_request(
-            self.client,
-            method="POST",
-            url=self.CATBOX_URL,
+        r = await self._upload_request(
+            self.CATBOX_URL,
             data={"reqtype": "fileupload", "userhash": ""},
             files={"fileToUpload": (filename, content, content_type)},
         )
@@ -114,10 +136,8 @@ class FileUploader:
         if not self.imgbb_api_key:
             raise RuntimeError("IMGBB_API_KEY not configured")
         b64 = base64.b64encode(content).decode()
-        r = await retry_request(
-            self.client,
-            method="POST",
-            url=self.IMGBB_URL,
+        r = await self._upload_request(
+            self.IMGBB_URL,
             data={"key": self.imgbb_api_key, "image": b64},
         )
         r.raise_for_status()
@@ -169,15 +189,16 @@ class FileUploader:
         """
         async with self.semaphore:
             # Phase 1: URL-based uploads
-            try:
-                result = await self._catbox_url_upload(url)
-                if await self._check_content(result):
-                    return result
-                logger.warning(f"Catbox URL upload returned empty content for {url}")
-            except Exception as e:
-                logger.warning(f"Catbox URL upload failed ({e}) for {url}")
+            if self._available(self.CATBOX_URL):
+                try:
+                    result = await self._catbox_url_upload(url)
+                    if await self._check_content(result):
+                        return result
+                    logger.warning(f"Catbox URL upload returned empty content for {url}")
+                except Exception as e:
+                    logger.warning(f"Catbox URL upload failed ({e}) for {url}")
 
-            if self.imgbb_api_key:
+            if self.imgbb_api_key and self._available(self.IMGBB_URL):
                 try:
                     result = await self._imgbb_url_upload(url)
                     if await self._check_content(result):
@@ -186,21 +207,30 @@ class FileUploader:
                 except Exception as e:
                     logger.warning(f"imgbb URL upload failed ({e}) for {url}")
 
+            s3_available = bool(self.s3_config and self.s3_config.get("endpoint"))
+            if not (
+                self._available(self.CATBOX_URL)
+                or (self.imgbb_api_key and self._available(self.IMGBB_URL))
+                or s3_available
+            ):
+                raise RuntimeError(f"All upload methods are rate limited for {url}")
+
             # Phase 2: download once, then try file-based uploads
             try:
                 content, content_type, filename = await self._download(url)
             except Exception as e:
                 raise RuntimeError(f"Failed to download image for file upload: {e}")
 
-            try:
-                result = await self._catbox_file_upload(content, content_type, filename)
-                if await self._check_content(result):
-                    return result
-                logger.warning(f"Catbox file upload returned empty content for {url}")
-            except Exception as e:
-                logger.warning(f"Catbox file upload failed ({e}) for {url}")
+            if self._available(self.CATBOX_URL):
+                try:
+                    result = await self._catbox_file_upload(content, content_type, filename)
+                    if await self._check_content(result):
+                        return result
+                    logger.warning(f"Catbox file upload returned empty content for {url}")
+                except Exception as e:
+                    logger.warning(f"Catbox file upload failed ({e}) for {url}")
 
-            if self.imgbb_api_key:
+            if self.imgbb_api_key and self._available(self.IMGBB_URL):
                 try:
                     result = await self._imgbb_file_upload(content, content_type, filename)
                     if await self._check_content(result):
@@ -209,7 +239,7 @@ class FileUploader:
                 except Exception as e:
                     logger.warning(f"imgbb file upload failed ({e}) for {url}")
 
-            if self.s3_config and self.s3_config.get("endpoint"):
+            if s3_available:
                 try:
                     return await self._s3_file_upload(content, content_type, filename)
                 except Exception as e:

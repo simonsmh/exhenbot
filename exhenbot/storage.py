@@ -87,6 +87,13 @@ async def get_gallery(gid: int) -> Optional[Gallery]:
     return await Gallery.filter(gid=gid).first()
 
 
+async def get_sent_gallery_ids(gids: list[int], chat_id: int) -> set[int]:
+    if not gids:
+        return set()
+    rows = await Gallery.filter(gid__in=gids).values_list("gid", "chat_ids")
+    return {gid for gid, chat_ids in rows if chat_ids and chat_id in chat_ids}
+
+
 async def get_task(chat_id: int) -> Optional[Task]:
     return await Task.filter(chat_id=chat_id).first()
 

@@ -215,8 +215,8 @@ class ExHentaiClient:
                 idx = segments.index("g")
                 gid_candidate = int(segments[idx + 1])
                 last_gid_value = gid_candidate
-            except Exception:
-                pass
+            except (ValueError, IndexError):
+                continue
 
             glink_nodes = a.xpath('.//div[@class="glink"]')
             title = (
@@ -336,32 +336,32 @@ class ExHentaiClient:
     async def imagedispatch(
         self, gid: int, page: int, imgkey: str, mpvkey: str, s: Optional[str] = None
     ) -> ImageDispatch:
-        async with self.semaphore:
-            payload = {
-                "method": "imagedispatch",
-                "gid": gid,
-                "page": page,
-                "imgkey": imgkey,
-                "mpvkey": mpvkey,
-            }
-            if s is not None:
-                payload["s"] = s
-            r = await retry_request(
-                self.client, method="POST", url=self.API_URL, json=payload
-            )
-            r.raise_for_status()
-            data = r.json()
-            ## check if result's i URL is accessable or retry with s
-            if data and data.get("i") is not None:
-                resp = await self.client.head(data["i"])
-                if resp.status_code != 200 and data.get("s") is not None:
-                    logger.warning(
-                        f"Image dispatch failed, retrying with s: {data['i']}"
-                    )
-                    return await self.imagedispatch(
-                        gid, page, imgkey, mpvkey, data["s"]
-                    )
-            return ImageDispatch.from_dict(data)
+        payload = {
+            "method": "imagedispatch",
+            "gid": gid,
+            "page": page,
+            "imgkey": imgkey,
+            "mpvkey": mpvkey,
+        }
+        if s is not None:
+            payload["s"] = s
+
+        for _ in range(3):
+            async with self.semaphore:
+                response = await retry_request(
+                    self.client, method="POST", url=self.API_URL, json=payload
+                )
+                response.raise_for_status()
+                dispatch = ImageDispatch.from_dict(response.json())
+                probe = await self.client.head(dispatch.i)
+            if probe.status_code == 200 or dispatch.s is None:
+                return dispatch
+
+            logger.warning(f"Image dispatch failed, retry token available for page {page}")
+            payload["s"] = dispatch.s
+
+        probe.raise_for_status()
+        raise RuntimeError(f"Image dispatch returned HTTP {probe.status_code} for page {page}")
 
 
 class EhTagConverter:
@@ -377,6 +377,7 @@ class EhTagConverter:
         self.data: Dict[str, Dict[str, Dict[str, str]]] = {}
         self.sha: Optional[str] = None
         self._loaded = False
+        self._load_lock = asyncio.Lock()
         self.cache_dir = Path(local_dir)
         self.db_cache_file = self.cache_dir / "db.full.json"
         self.sha_cache_file = self.cache_dir / "sha"
@@ -436,6 +437,13 @@ class EhTagConverter:
         if self._loaded and not force_update:
             return
 
+        async with self._load_lock:
+            # Another request may have initialized the database while we waited.
+            if self._loaded and not force_update:
+                return
+            await self._load_database(force_update)
+
+    async def _load_database(self, force_update: bool) -> None:
         # Ensure cache directory exists
         await self._ensure_cache_dir()
 

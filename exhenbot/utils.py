@@ -9,6 +9,7 @@ async def retry_request(
     *args,
     max_retries: int = 2,
     backoff_factor: float = 1.0,
+    non_retryable_statuses: tuple[int, ...] = (403, 404, 412),
     **kwargs,
 ) -> httpx.Response:
     """Retry POST request with exponential backoff."""
@@ -18,7 +19,7 @@ async def retry_request(
             response.raise_for_status()
             return response
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            if e.response.status_code in [403, 404, 412]:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in non_retryable_statuses:
                 logger.error(f"Request failed with status code {e.response.status_code}: {e.response.text}")
                 raise
             if attempt == max_retries:

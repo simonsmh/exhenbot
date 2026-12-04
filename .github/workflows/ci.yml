@@ -1,0 +1,43 @@
+name: Tests
+
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: exhenbot_test
+          POSTGRES_USER: exhenbot
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Run unit and SQLite integration tests
+        run: uv run --locked python -m unittest discover -s tests -v
+      - name: Run PostgreSQL integration tests
+        env:
+          EXHENBOT_TEST_DB_URL: postgres://exhenbot:test-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/exhenbot_test
+        run: uv run --locked python -m unittest discover -s tests -p test_integration.py -v
+      - name: Build distribution
+        run: uv build
