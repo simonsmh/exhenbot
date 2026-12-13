@@ -19,6 +19,8 @@ class Settings:
     fileuploader_semaphore_size: int
     fileuploader_timeout: int
     fileuploader_proxy: str
+    catbox_enabled: bool
+    imgbb_enabled: bool
     imgbb_api_key: str
 
     # S3
@@ -53,6 +55,15 @@ class Settings:
     telegram_semaphore_size: str
 
 
+def _enabled(name: str) -> bool:
+    value = os.getenv(name, "true").strip().lower()
+    if value in ("true", "1", "yes", "on"):
+        return True
+    if value in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
 def load_settings() -> Settings:
     """Load settings from environment variables with reasonable defaults."""
     return Settings(
@@ -71,6 +82,8 @@ def load_settings() -> Settings:
         ),
         fileuploader_timeout=int(os.environ.get("FILEUPLOADER_TIMEOUT", 30)),
         fileuploader_proxy=os.environ.get("FILEUPLOADER_PROXY"),
+        catbox_enabled=_enabled("CATBOX_ENABLED"),
+        imgbb_enabled=_enabled("IMGBB_ENABLED"),
         imgbb_api_key=os.environ.get("IMGBB_API_KEY"),
         s3_endpoint=os.environ.get("S3_ENDPOINT"),
         s3_access_key=os.environ.get("S3_ACCESS_KEY"),

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import unittest
 from collections import Counter
 from datetime import UTC, datetime
@@ -7,11 +8,49 @@ from unittest.mock import patch
 
 import httpx
 
+from exhenbot.config import load_settings
 from exhenbot.uploader_client import FileUploader
 from exhenbot.utils import retry_request
 
 
 class UploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_switches_apply_to_url_and_file_uploads(self):
+        for catbox, imgbb, host in [
+            ("false", "false", None),
+            ("false", "true", "api.imgbb.com"),
+            ("true", "false", "catbox.moe"),
+        ]:
+            with self.subTest(catbox=catbox, imgbb=imgbb), patch.dict(
+                os.environ, CATBOX_ENABLED=catbox, IMGBB_ENABLED=imgbb
+            ):
+                settings = load_settings()
+                uploader = FileUploader(
+                    catbox_enabled=settings.catbox_enabled,
+                    imgbb_enabled=settings.imgbb_enabled,
+                    imgbb_api_key="test-only",
+                    s3_config={"endpoint": "https://s3.test"},
+                )
+                await uploader.aclose()
+                calls = []
+
+                def respond(request):
+                    calls.append((request.method, request.url.host))
+                    if request.method == "GET":
+                        return httpx.Response(200, content=b"image")
+                    return httpx.Response(403)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as uploader.client:
+                    with patch.object(uploader, "_s3_file_upload", return_value="https://s3.test/file") as s3:
+                        result = await uploader.upload_url("https://source.test/image")
+                        self.assertEqual(result, "https://s3.test/file")
+                        self.assertEqual(s3.await_args.args[0], b"image")
+                posts = [("POST", host)] if host else []
+                self.assertEqual(calls, posts + [("GET", "source.test")] + posts)
+
+    def test_no_provider_configured(self):
+        with self.assertRaisesRegex(ValueError, "S3_ENDPOINT"):
+            FileUploader(catbox_enabled=False, imgbb_enabled=False, imgbb_api_key="test-only")
+
     async def test_rate_limited_uploads_share_cooldown_and_recover(self):
         uploader = FileUploader(semaphore_size=2, imgbb_api_key="test-only")
         await uploader.aclose()

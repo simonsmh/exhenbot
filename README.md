@@ -4,7 +4,7 @@
 
 - 监听含有 ExHentai 链接的消息或使用命令解析
 - 抓取画廊与 MPV 图集信息
-- 通过 Catbox 托管原图直链
+- 通过 Catbox、ImgBB 或 S3 托管原图
 - 使用 EhTagTranslation 数据库翻译标签
 - 在 Telegraph 创建图文页
 - 去重落库（PostgreSQL 或内置 SQLite），并把消息发送至 Telegram
@@ -14,7 +14,7 @@
 - **消息监听与命令**：自动匹配 `https://e.hentai.org/g/<gid>/<token>`；支持 `/parse` 命令
 - **批处理任务**：通过 `/add_task` 添加任务，`/clear_task` 清除当前会话任务；按间隔自动搜索并推送
 - **标签翻译**：本地缓存 EhTagTranslation 数据库，离线可用
-- **图床镜像**：Catbox URL 上传，失败自动重试
+- **图床镜像**：可选择 Catbox、ImgBB 和 S3，失败时自动切换
 - **数据库**：Tortoise ORM，支持 PostgreSQL/SQLite，自动建表
 - **部署**：Dockerfile 与 docker-compose 一键部署
 
@@ -102,6 +102,8 @@ docker run --env-file stack.env --rm exhenbot:local
 - File Uploader
   - **FILEUPLOADER_SEMAPHORE_SIZE**：并发度，默认 `10`
   - **FILEUPLOADER_TIMEOUT**：超时时间（秒），默认 `30`
+  - **CATBOX_ENABLED** 和 **IMGBB_ENABLED** 默认均为 `true`。设为 `false` 后会跳过该服务的 URL 上传和文件上传。ImgBB 还需配置 `IMGBB_API_KEY`。
+  - 仅使用 S3 时，配置好 S3 后在 `stack.env` 中设置 `CATBOX_ENABLED=false` 和 `IMGBB_ENABLED=false`。Bot 会直接下载原图并上传到 S3。没有可用图床且未设置 `S3_ENDPOINT` 时，Bot 会在启动时报错。
 
 - Telegraph
   - **TELEGRAPH_AUTHOR_NAME**：默认 `exhenbot`
@@ -166,7 +168,7 @@ docker run --env-file stack.env --rm exhenbot:local
 
 1. 解析画廊页与 MPV 页，抽取全量图片与下载令牌
 2. 调用 `imagedispatch` 获取每页直链
-3. 把直链镜像到 Catbox，生成公开可访问链接
+3. 将图片上传到已启用的图床，生成公开可访问链接
 4. 加载/更新 EhTagTranslation 数据库，批量翻译标签（本地缓存 SHA + JSON）
 5. 创建 Telegraph 图文页并返回 URL
 6. 写入数据库去重（`gid` 主键），再次解析将直接复用
@@ -189,7 +191,7 @@ docker run --env-file stack.env --rm exhenbot:local
 - 运行：`uv run -m exhenbot`
 - 主要模块：
   - `exhentai_client.py`：抓取与解析、API 调用
-  - `catbox_client.py`：图床上传
+  - `uploader_client.py`：图床上传
   - `telegraph_client.py`：页面创建
   - `storage.py`：Tortoise ORM 模型与存取
   - `config.py`：配置加载

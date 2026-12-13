@@ -25,7 +25,16 @@ class FileUploader:
         s3_config: dict = None,
         imgbb_api_key: str = None,
         proxy: str = None,
+        catbox_enabled: bool = True,
+        imgbb_enabled: bool = True,
     ):
+        self._enabled = set()
+        if catbox_enabled:
+            self._enabled.add(self.CATBOX_URL)
+        if imgbb_enabled and imgbb_api_key:
+            self._enabled.add(self.IMGBB_URL)
+        if not self._enabled and not (s3_config and s3_config.get("endpoint")):
+            raise ValueError("No upload provider available. Enable Catbox, configure ImgBB or set S3_ENDPOINT.")
         self.client = httpx.AsyncClient(
             headers=self._HEADERS,
             timeout=timeout,
@@ -42,7 +51,7 @@ class FileUploader:
         await self.client.aclose()
 
     def _available(self, provider: str) -> bool:
-        return monotonic() >= self._retry_after.get(provider, 0.0)
+        return provider in self._enabled and monotonic() >= self._retry_after.get(provider, 0.0)
 
     async def _upload_request(self, provider: str, **kwargs) -> httpx.Response:
         try:
@@ -198,7 +207,7 @@ class FileUploader:
                 except Exception as e:
                     logger.warning(f"Catbox URL upload failed ({e}) for {url}")
 
-            if self.imgbb_api_key and self._available(self.IMGBB_URL):
+            if self._available(self.IMGBB_URL):
                 try:
                     result = await self._imgbb_url_upload(url)
                     if await self._check_content(result):
@@ -210,7 +219,7 @@ class FileUploader:
             s3_available = bool(self.s3_config and self.s3_config.get("endpoint"))
             if not (
                 self._available(self.CATBOX_URL)
-                or (self.imgbb_api_key and self._available(self.IMGBB_URL))
+                or self._available(self.IMGBB_URL)
                 or s3_available
             ):
                 raise RuntimeError(f"All upload methods are rate limited for {url}")
@@ -230,7 +239,7 @@ class FileUploader:
                 except Exception as e:
                     logger.warning(f"Catbox file upload failed ({e}) for {url}")
 
-            if self.imgbb_api_key and self._available(self.IMGBB_URL):
+            if self._available(self.IMGBB_URL):
                 try:
                     result = await self._imgbb_file_upload(content, content_type, filename)
                     if await self._check_content(result):

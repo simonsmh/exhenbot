@@ -61,6 +61,8 @@ uploader = FileUploader(
         "public_url": settings.s3_public_url,
         "prefix": settings.s3_prefix,
     },
+    catbox_enabled=settings.catbox_enabled,
+    imgbb_enabled=settings.imgbb_enabled,
     imgbb_api_key=settings.imgbb_api_key,
     proxy=settings.fileuploader_proxy,
 )
