@@ -48,7 +48,7 @@ docker compose up -d
 
 compose 默认使用镜像 `ghcr.io/simonsmh/exhenbot:main`，也可以自行构建（见下）。
 
-### 方式二：本地运行（Python 3.14）
+### 方式二：本地运行（Python 3.15）
 
 使用 uv（推荐）：
 
@@ -205,7 +205,7 @@ docker run --env-file stack.env --rm exhenbot:local
 
 ## 测试
 
-使用 Python 3.14 和 uv 运行单元测试及 SQLite 集成测试。
+使用 Python 3.15 和 uv 运行单元测试及 SQLite 集成测试。
 
 ```sh
 uv sync --locked
